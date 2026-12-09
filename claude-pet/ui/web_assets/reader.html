@@ -1,0 +1,1038 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>reader</title>
+<!-- Qt 自带：用于 JS ↔ Python 通信（页码回传） -->
+<script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+<style>
+  :root{
+    --bg:   rgb(250,247,235);
+    --text: rgb(40,38,34);
+    --hl:   rgb(255,226,150);
+    --faint:rgb(160,155,145);
+    --fs: 22px;
+    --weight: 400;
+    --footer-h: 40px;
+    --reader-top: 0px;
+    --pad-x: 56px;   /* 正文左右留白 */
+    --pad-y: 40px;   /* 正文上下留白 */
+    --gap: 48px;     /* 双页时两栏中缝（与 JS 的 GAP 保持一致） */
+  }
+  *{ margin:0; padding:0; box-sizing:border-box; }
+  [hidden]{ display:none !important; }
+  html,body{
+    width:100%; height:100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Microsoft YaHei","微软雅黑",sans-serif;
+    overflow:hidden;
+    -webkit-user-select:none; user-select:none;
+    cursor:default;
+  }
+  /* 外层：只负责留白，不裁剪 */
+  #stage{
+    position:absolute; left:0; top:0;
+    width:100%; height:100%;
+    padding: var(--pad-y) var(--pad-x) calc(var(--pad-y) + var(--footer-h));
+  }
+  /* 内层视口：裁剪边界正好卡在正文内容宽度上 →
+     翻页平移后，下一页被完整裁掉，不会有文字露在留白里。 */
+  #viewport{
+    position:relative;
+    width:100%; height:100%;
+    overflow:hidden;
+  }
+  /* 书页内容：多列布局把长文铺成一列一列（= 一页一页） */
+  #book{
+    position:relative;
+    height:100%;
+    column-fill:auto;
+    column-gap: var(--gap);
+    font-size: var(--fs);
+    font-weight: var(--weight);
+    font-family: var(--reader-font, "Microsoft YaHei"), "微软雅黑", sans-serif;
+    line-height: var(--reader-line-spacing, 1.9);
+    letter-spacing: var(--reader-letter-spacing, normal);
+    will-change: transform;
+  }
+  #viewport.turning #book{
+    transition: transform .28s cubic-bezier(.4,.0,.2,1);
+  }
+  #pageShade{
+    position:absolute; inset:0; pointer-events:none;
+    opacity:0;
+  }
+  #pageShade.forward{ background:linear-gradient(to left, rgba(0,0,0,.24), transparent 54px); }
+  #pageShade.backward{ background:linear-gradient(to right, rgba(0,0,0,.24), transparent 54px); }
+  #pageShade.forward,#pageShade.backward{ animation:page-shade .28s ease-out; }
+  @keyframes page-shade{ 0%{opacity:.25} 40%{opacity:1} 100%{opacity:0} }
+  #footer{
+    position:absolute; bottom:0; width:100%; height:var(--footer-h);
+    display:grid; place-items:center; font-size:13px; color:var(--faint);
+  }
+  #wordCount{ position:absolute; right:25px; bottom:12px; font-size:12px; }
+  .pageArrow{
+    position:absolute; top:calc((100% - var(--reader-top)) / 2); transform:translateY(-50%);
+    width:32px; height:46px; color:var(--text); background:transparent;
+    border:0; border-radius:10px; font:27px "Segoe UI", sans-serif;
+    display:grid; place-items:center;
+    cursor:pointer;
+    transition:background-color .11s ease-in-out, opacity .14s ease-in-out, visibility .14s;
+  }
+  .pageArrow:hover,.pageArrow:focus{ background:rgba(128,128,128,.14); }
+  .pageArrow:disabled{ opacity:.25; cursor:default; }
+  #pageBack{ left:8px; }
+  #pageForward{ right:8px; }
+  body:not(.show-navigation) .pageArrow:not(:focus){
+    opacity:0; visibility:hidden; pointer-events:none;
+  }
+  body:not(.show-navigation) #wordCount,
+  body:not(.show-navigation) #pageTotal{ visibility:hidden; }
+  #pageTotal{ display:none; }
+  body.show-navigation #pageTotal{ display:inline; }
+  body.ebook{ --footer-h:54px; }
+  /* 双页变淡遮罩（4b）：双页朗读时盖在「还没念到的那一页」上，
+     用背景色 + opacity 把该页文字淡下去（opacity 作用于遮罩自身 → 透出
+     底下文字的 45%）。pointer-events:none 让 Ctrl+点击能穿透到下面的句子。
+     位置/宽度由 JS updateDim() 按「当前朗读的是左页还是右页」动态设置。 */
+  #dimMask{
+    position:absolute; top:0; height:100%;
+    background: var(--bg);
+    opacity:.55;
+    pointer-events:none;
+    display:none;
+    transition: opacity .2s, left .2s, width .2s;
+  }
+  /* 每个朗读句（= 桌宠气泡 = 一段 TTS） */
+  .seg{ }
+  /* 正在朗读的句子：整段铺暖色底，圆角 */
+  .seg.hl, [data-reader-block].hl{
+    background: var(--hl);
+    border-radius: 6px;
+    box-shadow: 0 0 0 4px var(--hl);   /* 让高亮块四周也染色，视觉更连续 */
+    transition: background .2s;
+  }
+  /* 段落（slice2 markdown 渲染后用）
+     text-indent:2em → 每段首行缩进 2 字符（中文排版惯例）。只作用于段落 <p>，
+     标题 h1~h3 不缩进（需求：不加在标题前）。原文段首缩进已被 markdown 渲染
+     阶段吃掉（半角/全角/不换行空格都会），故这里统一加，每段正好一个缩进、
+     不会双重缩进。列表项段落是 display:inline（见下），text-indent 对内联无效，
+     天然不受影响。 */
+  #book p{ margin: 0 0 .8em 0; text-align: justify; text-indent: 2em; }
+  .reader-line-indent{ display:none; }
+  #book p .reader-line-indent{ display:inline-block; width:2em; }
+  #book li p .reader-line-indent{ display:none; }
+  #book h1,#book h2,#book h3{ margin:.4em 0 .5em; line-height:1.4; }
+  #book table{ border-collapse:collapse; margin:.6em 0; font-size:.86em; }
+  #book th,#book td{ border:1px solid var(--faint); padding:4px 10px; }
+  #book img{
+    display:block; width:100%; height:var(--reader-page-height);
+    object-fit:scale-down; break-before:column; break-after:column; break-inside:avoid;
+  }
+  #book strong{ font-weight:700; }
+  #book em{ font-style:italic; }
+  /* 列表：
+     - 有序 <ol>：序号已由 reader_render 作为正文文本注入（气泡/朗读/阅读器一致），
+       故 list-style:none 关掉浏览器自动序号，避免重复。
+     - 无序 <ul>：list-style:disc，符号由 CSS 画（不进文本节点、不影响高亮匹配）；
+       inside 让符号排进内容流，避免多列布局把 outside 的符号裁到留白外看不见。 */
+  #book ol{ list-style:none; margin:0 0 .8em 0; padding-left:.5em; }
+  #book ul{ list-style:disc inside; margin:0 0 .8em 0; padding-left:.5em; }
+  #book li{ margin:0; text-align: justify; }
+  #book li p{ margin:0 0 .3em 0; display:inline; }
+  #tocLayer{
+    position:absolute; top:0; right:0; bottom:0; left:0; z-index:2;
+  }
+  #tocPanel{
+    position:absolute; top:9px; width:296px; max-width:calc(100% - 24px);
+    min-height:min(155px, calc(100% - 22px)); max-height:min(544px, calc(100% - 22px));
+    display:flex; flex-direction:column; overflow:hidden; outline:none;
+    border-radius:16px; padding:6px 7px 8px;
+    background:var(--toc-tint, var(--bg));
+    backdrop-filter:blur(var(--toc-blur, 14px));
+    box-shadow:0 8px 25px rgba(0,0,0,.24), inset 0 0 0 1px rgba(var(--toc-shade),.22),
+      inset 0 1px 2px rgba(255,255,255,.38), inset 0 -2px 8px rgba(var(--toc-shade),.08);
+  }
+  #tocTitle{
+    padding:4px 0 6px; text-align:center; font-size:17px; font-weight:700;
+    opacity:.7; border-bottom:1px solid rgba(var(--toc-shade),.28);
+  }
+  #tocEntries{
+    overflow:auto; padding-top:3px; overscroll-behavior:contain;
+  }
+  #tocEntries::-webkit-scrollbar{ width:7px; }
+  #tocEntries::-webkit-scrollbar-thumb{ background:rgba(var(--toc-shade),.28); border-radius:5px; }
+  #tocEntries button{
+    display:flex; align-items:flex-start; gap:8px; width:100%; min-height:38px;
+    padding:8px 10px 8px calc(10px + var(--indent));
+    border:0; border-radius:10px; color:inherit; background:transparent;
+    font:700 16px/1.38 "Microsoft YaHei",sans-serif; text-align:left; cursor:pointer;
+    transition:background-color .11s ease-in-out;
+  }
+  #tocEntries button[aria-current]{ background:rgba(var(--toc-shade),.15); }
+  #tocEntries button:hover{ background:rgba(var(--toc-shade),.10); }
+  #tocEntries button[aria-current]:hover{ background:rgba(var(--toc-shade),.25); }
+  #tocEntries button:focus{ outline:2px solid #2976da; outline-offset:-2px; }
+  .toc-name{ flex:1; min-width:0; overflow-wrap:anywhere; }
+  .toc-page{ min-width:2.5em; text-align:right; font-weight:400; opacity:.65; font-variant-numeric:tabular-nums; }
+  .toc-empty{ padding:10px; font-size:15px; }
+  #tocPanel:not([data-kind="toc"]){ min-height:0; }
+  #tocPanel[data-kind="bookmarks"]{ min-height:min(155px, calc(100% - 22px)); }
+  #tocEntries button[aria-selected="true"]{ background:rgba(var(--toc-shade),.16); }
+  .popup-row{ display:grid; gap:5px; margin:5px 1px; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr); }
+  #tocEntries .popup-control, #popupActions button{
+    display:block; text-align:center; padding:5px; margin:0; min-height:32px;
+    border:1px solid transparent; border-radius:9px; color:inherit;
+    background:rgba(var(--toc-shade),.08); font:inherit; cursor:pointer;
+    transition:background-color .11s ease-in-out;
+  }
+  #tocEntries .popup-control:hover, #popupActions button:hover{ background:rgba(var(--toc-shade),.16); }
+  #tocPanel[data-kind="settings"]{ width:330px; border-radius:22px; padding:10px 12px; }
+  #tocPanel[data-kind="settings"] #tocTitle{ padding:2px 0 10px; }
+  #tocPanel[data-kind="settings"] #tocEntries{ padding:15px 12px 10px; }
+  .settings-toolbar{ display:grid; grid-template-columns: 1fr 76px; gap:10px; }
+  .settings-size{
+    display:grid; grid-template-columns:1fr 38px 1fr; align-items:center;
+    border-radius:999px; background:rgba(var(--toc-shade),.09); text-align:center;
+  }
+  .settings-size output{ opacity:.65; font-size:14px; font-variant-numeric:tabular-nums; }
+  #tocEntries .settings-size button{ background:transparent; border-radius:999px; min-height:44px; }
+  #tocEntries .settings-size button:last-child{ font-size:20px; }
+  #tocEntries .settings-size button:hover{ background:rgba(var(--toc-shade),.09); }
+  #tocEntries .settings-size button:disabled{ opacity:.4; cursor:default; background:transparent; }
+  #tocEntries .settings-pill{ min-height:44px; border-radius:999px; font-weight:600; }
+  #tocEntries .settings-pill[aria-pressed="true"]{ background:rgba(var(--toc-shade),.16); }
+  .settings-themes{ display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin:16px 0; }
+  #tocEntries .theme-card{
+    display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px;
+    height:90px; border-radius:17px; border-color:rgba(128,128,128,.23); font-size:13px;
+  }
+  #tocEntries .theme-card:hover{ box-shadow:inset 0 0 0 1px rgba(128,128,128,.45); }
+  #tocEntries .theme-card[aria-pressed="true"]{ border-color:currentColor; box-shadow:inset 0 0 0 1px currentColor; }
+  .settings-sample{ font-size:27px; line-height:1.18; }
+  .settings-sample small{ font-size:13px; }
+  .settings-extra{ display:grid; gap:12px; margin-top:14px; padding-top:14px; border-top:1px solid rgba(var(--toc-shade),.17); }
+  .settings-field{ display:grid; grid-template-columns:3.4em minmax(0,1fr) 3.6em; gap:8px; align-items:center; font-size:14px; }
+  .settings-field input{ width:100%; accent-color:currentColor; }
+  .settings-field output{ font-variant-numeric:tabular-nums; text-align:right; }
+  .settings-field select{
+    grid-column:2 / -1; padding:5px 8px; min-height:34px; border-radius:9px;
+    border:1px solid rgba(var(--toc-shade),.20); color:inherit; background:var(--bg); font:inherit;
+  }
+  #tocPanel[data-kind="settings"] #tocEntries :focus{ outline:none; }
+  #tocPanel[data-kind="settings"] #tocEntries :focus-visible{
+    outline:2px solid #2976da; outline-offset:2px;
+  }
+  #popupActions{ padding-top:2px; }
+  #popupActions button:disabled{ opacity:.4; cursor:default; }
+  #popupSearch .history-search{
+    display:flex; align-items:center; padding:6px 12px 10px;
+    border-bottom:1px solid rgba(var(--toc-shade),.2);
+  }
+  .history-search-icon{
+    flex:none; width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:1.8;
+    stroke-linecap:round; stroke-linejoin:round; opacity:.6;
+  }
+  #popupSearch input{
+    flex:1; margin-left:12px; min-width:0; padding:4px 0; border:0; outline:0; background:transparent;
+    color:inherit; font:400 21px/1.3 "Microsoft YaHei",sans-serif;
+  }
+  #popupSearch input::placeholder{ color:inherit; opacity:.38; }
+  #popupSearch input::-webkit-search-cancel-button{ display:none; }
+  .history-pills{ display:grid; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr); gap:8px; padding:10px 10px 4px; }
+  .history-pills button{
+    padding:5px 0; border:0; border-radius:999px; outline:none; color:inherit; cursor:pointer;
+    background:rgba(var(--toc-shade),.07); font:400 14px/1.4 "Microsoft YaHei",sans-serif;
+    opacity:.75; transition:background-color .14s ease-in-out, opacity .14s ease-in-out;
+  }
+  .history-pills button:hover{ background:rgba(var(--toc-shade),.13); opacity:1; }
+  .history-pills button[aria-pressed="true"]{ background:rgba(var(--toc-shade),.22); font-weight:700; opacity:1; }
+  .history-pills button:focus-visible{ outline:2px solid #2976da; outline-offset:1px; }
+  #tocPanel[data-kind="history"]{ width:560px; padding:12px 8px 8px; border-radius:22px; }
+  #tocPanel[data-kind="history"] #tocTitle{
+    position:absolute; width:1px; height:1px; padding:0; border:0; overflow:hidden; clip:rect(0 0 0 0);
+  }
+  #tocPanel[data-kind="history"] #tocEntries{ min-height:150px; max-height:min(380px, calc(100vh - 190px)); padding:6px 2px 0; }
+  #tocEntries button.history-row{
+    align-items:center; min-height:56px; padding:7px 12px; font-weight:400;
+  }
+  .history-icon{
+    flex:none; width:36px; height:36px; padding:8px; border-radius:10px; box-sizing:border-box;
+    fill:none; stroke:var(--tone); stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round;
+    background:var(--tone-bg);
+  }
+  .history-row{ --tone:#7c5ce6; --tone-bg:rgba(124,92,230,.16); }
+  .history-row[data-source="clipboard"]{ --tone:#d9791a; --tone-bg:rgba(224,138,46,.18); }
+  .history-row[data-source="ocr"]{ --tone:#23935a; --tone-bg:rgba(47,165,107,.18); }
+  .history-row[data-source="ebook"]{ --tone:#2f6fe0; --tone-bg:rgba(59,130,246,.16); }
+  .history-text{ flex:1; min-width:0; margin:0 8px 0 12px; display:flex; flex-direction:column; }
+  .history-title{
+    overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:16px; font-weight:600; line-height:1.35;
+  }
+  .history-title mark{ background:rgba(255,196,0,.4); color:inherit; border-radius:3px; }
+  .history-meta{ margin-top:2px; font-size:12.5px; font-weight:400; opacity:.6; line-height:1.3; }
+  .history-tag{
+    flex:none; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600;
+    background:rgba(var(--toc-shade),.12);
+  }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <div id="viewport">
+      <div id="book"></div>
+      <!-- 双页变淡遮罩（4b）：盖在还没念到的那一页上，JS 控位置/显隐 -->
+      <div id="dimMask"></div>
+      <div id="pageShade"></div>
+    </div>
+  </div>
+  <button id="pageBack" class="pageArrow" type="button" aria-label="上一页">‹</button>
+  <button id="pageForward" class="pageArrow" type="button" aria-label="下一页">›</button>
+  <div id="footer">
+    <div><span id="pageNumber">—</span><span id="pageTotal"></span></div>
+    <span id="wordCount"></span>
+  </div>
+  <div id="tocLayer" hidden>
+    <section id="tocPanel" role="dialog" aria-modal="true" aria-labelledby="tocTitle" tabindex="-1">
+      <h2 id="tocTitle">目录</h2>
+      <div id="popupSearch" hidden></div>
+      <div id="tocEntries"></div>
+      <div id="popupActions" hidden></div>
+    </section>
+  </div>
+
+<script>
+"use strict";
+// ── 与 CSS 变量保持一致的常量（中缝宽）──
+const GAP = 48;
+
+const viewport = document.getElementById('viewport');
+const book     = document.getElementById('book');
+const dimMask  = document.getElementById('dimMask');
+const pageShade = document.getElementById('pageShade');
+const pageNumber = document.getElementById('pageNumber');
+const pageTotal = document.getElementById('pageTotal');
+const wordCount = document.getElementById('wordCount');
+const pageBack = document.getElementById('pageBack');
+const pageForward = document.getElementById('pageForward');
+const tocLayer = document.getElementById('tocLayer');
+const tocPanel = document.getElementById('tocPanel');
+const tocEntries = document.getElementById('tocEntries');
+const tocTitle = document.getElementById('tocTitle');
+const popupSearch = document.getElementById('popupSearch');
+const popupActions = document.getElementById('popupActions');
+let tocRequest = 0;
+let popupKind = '';
+let popupBackground = [];
+let popupTransparency = 70;
+let popupBlur = 100;
+let selectedBookmark = null;
+let tocPositions = [];
+let tocRows = [];
+let tocSections = new Map();
+let tocCurrentRow = null;
+
+let columnsPerView = 1;   // 1=单页 2=双页
+let spread = 0;           // 当前对开页索引（以「每屏列数」为步进）
+let bridge = null;        // QWebChannel 回传对象（页码）
+let curHlSeq = null;
+let targetsBySeq = new Map();
+let bookSession = '';
+let readingPosition = null;
+let positionBlocks = [];
+let imagePositions = [];
+let pendingLayout = null;
+let resizing = false;
+let lastSpread = 0;
+// ── 4b 新增：当前正在朗读的「列」（全局列索引，0 起）。──
+// 双页时一屏 2 列：activeCol 指向左页(偶)或右页(奇)，updateDim 据它把「另一页」变淡。
+// →/← 翻页 = activeCol ±1（单页每按翻一页，双页先左→右再翻页，天然统一）。
+let activeCol = 0;
+
+// ── 与 Python 通信：页码变化回传 ──
+new QWebChannel(qt.webChannelTransport, function(channel){
+  bridge = channel.objects.bridge;
+  relayout();
+});
+
+// ── 列宽 / 步进计算（viewport 已是纯内容区，不含留白）──
+function metrics(){
+  const contentW = viewport.clientWidth;
+  const contentH = viewport.clientHeight;
+  const colW = (contentW - (columnsPerView-1)*GAP) / columnsPerView;
+  return { contentW, contentH, colW, step: colW + GAP };
+}
+
+// ── 重新排版：设列宽/高、算总页、夹紧当前页、应用平移、回传页码 ──
+function relayout(){
+  const m = metrics();
+  book.style.width  = m.contentW + 'px';
+  book.style.height = m.contentH + 'px';
+  book.style.columnWidth = m.colW + 'px';
+  book.style.setProperty('--reader-page-height', m.contentH + 'px');
+
+  const totalCols = totalColumns(m.step);
+  const totalSpreads = Math.max(1, Math.ceil(totalCols / columnsPerView));
+  // 夹紧（窗口变大/字号变化后页数可能减少）
+  if (spread > totalSpreads - 1) spread = totalSpreads - 1;
+  if (spread < 0) spread = 0;
+
+  if (readingPosition) locateBookPosition(readingPosition);
+  applyTransform(m.step);
+  reportPage(totalSpreads, true);
+}
+
+function totalColumns(step){
+  // scrollWidth 含所有列总宽；四舍五入成列数
+  const sw = book.scrollWidth;
+  if (sw <= 0) return 1;
+  return Math.max(1, Math.round((sw + GAP) / step));
+}
+
+function applyTransform(step, animate = false){
+  const dx = spread * columnsPerView * step;
+  viewport.classList.toggle('turning', animate && spread !== lastSpread);
+  book.style.transform = 'translateX(' + (-dx) + 'px)';
+  if (animate && spread !== lastSpread){
+    pageShade.className = '';
+    void pageShade.offsetWidth;
+    pageShade.className = spread > lastSpread ? 'forward' : 'backward';
+  }
+  lastSpread = spread;
+}
+
+function reportPage(totalSpreads, keepPosition = false){
+  if (totalSpreads === undefined){
+    const m = metrics();
+    totalSpreads = Math.max(1, Math.ceil(totalColumns(m.step) / columnsPerView));
+  }
+  if (bridge && bridge.pageChanged){
+    bridge.pageChanged(spread + 1, totalSpreads);
+  }
+  pageNumber.textContent = spread + 1;
+  pageTotal.textContent = ' / ' + totalSpreads;
+  updatePageArrows(totalSpreads);
+  if (bookSession && bridge && bridge.bookPositionChanged && viewport.clientWidth > GAP){
+    if (!keepPosition || !readingPosition || !('block' in readingPosition)){
+      readingPosition = findBookPosition();
+    }
+    if (readingPosition) {
+      updateTocChapter(readingPosition.chapter_id);
+      const ratio = totalSpreads <= 1 ? 0 : spread / (totalSpreads - 1);
+      bridge.bookPositionChanged(bookSession, JSON.stringify({
+        ...readingPosition, ratio, page: spread + 1, total: totalSpreads
+      }));
+    }
+  }
+}
+
+// ── 翻页 ──
+function nextPage(){ pageTurn(1); }
+function prevPage(){ pageTurn(-1); }
+function goToSpread(i, animate = true){
+  const m = metrics();
+  const totalSpreads = Math.max(1, Math.ceil(totalColumns(m.step) / columnsPerView));
+  spread = Math.max(0, Math.min(totalSpreads - 1, i));
+  applyTransform(m.step, animate);
+  reportPage(totalSpreads);
+}
+
+function textNodes(element){
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) {
+    if (walker.currentNode.length) nodes.push(walker.currentNode);
+  }
+  return nodes;
+}
+
+function columnOfRect(rect){
+  return colOfRel(rect.left - book.getBoundingClientRect().left);
+}
+
+function charColumn(range, node, offset){
+  range.setStart(node, offset);
+  range.setEnd(node, Math.min(node.length, offset + 1));
+  const rect = range.getClientRects()[0];
+  return rect ? columnOfRect(rect) : 0;
+}
+
+function findBookPosition(){
+  const column = spread * columnsPerView;
+  const image = imagePositions.find(({element}) => columnOfRect(element.getBoundingClientRect()) === column);
+  if (image){
+    return {chapter_id: image.chapter, block: image.block, offset: 0, image: image.index,
+      label: image.element.alt.trim().slice(0, 48) || '图片'};
+  }
+  const range = document.createRange();
+  let preceding = null;
+  for (const {chapter, block, element} of positionBlocks){
+    const rectangles = Array.from(element.getClientRects()).filter(rect => rect.width && rect.height);
+    if (!rectangles.length) continue;
+    const position = {chapter_id: chapter, block, offset: 0,
+      label: element.textContent.trim().slice(0, 48)};
+    preceding = position;
+    if (columnOfRect(rectangles[rectangles.length - 1]) < column) continue;
+    if (columnOfRect(rectangles[0]) >= column) return position;
+    let offset = 0;
+    for (const node of textNodes(element)){
+      if (charColumn(range, node, node.length - 1) >= column){
+        let low = 0;
+        let high = node.length - 1;
+        while (low < high){
+          const middle = Math.floor((low + high) / 2);
+          if (charColumn(range, node, middle) >= column) high = middle;
+          else low = middle + 1;
+        }
+        position.offset = offset + low;
+        position.label = element.textContent.slice(position.offset).trim().slice(0, 48);
+        return position;
+      }
+      offset += node.length;
+    }
+    return position;
+  }
+  return preceding;
+}
+
+function bookPositionColumn(position, chapter){
+  if (position.image !== undefined){
+    const image = imagePositions.find(item => item.chapter === position.chapter_id && item.index === position.image);
+    if (image) return columnOfRect(image.element.getBoundingClientRect());
+  }
+  const target = chapter[Math.min(position.block || 0, chapter.length - 1)];
+  if (!target) return null;
+  const nodes = textNodes(target.element);
+  let offset = position.offset || 0;
+  let column = columnOfRect(target.element.getBoundingClientRect());
+  const range = document.createRange();
+  for (const node of nodes){
+    if (offset < node.length || node === nodes[nodes.length - 1]){
+      column = charColumn(range, node, Math.min(offset, node.length - 1));
+      break;
+    }
+    offset -= node.length;
+  }
+  return column;
+}
+
+function locateBookPosition(position){
+  const chapter = positionBlocks.filter(item => item.chapter === position.chapter_id);
+  const column = bookPositionColumn(position, chapter);
+  if (column === null){
+    const pages = Math.ceil(totalColumns(metrics().step) / columnsPerView);
+    spread = Math.max(0, Math.min(pages - 1, Math.round((position.ratio || 0) * (pages - 1))));
+  } else {
+    activeCol = column;
+    spread = Math.floor(column / columnsPerView);
+  }
+}
+
+function bookPageNumbers(session, positions){
+  if (session !== bookSession) return null;
+  const chapters = new Map();
+  for (const block of positionBlocks){
+    if (!chapters.has(block.chapter)) chapters.set(block.chapter, []);
+    chapters.get(block.chapter).push(block);
+  }
+  return positions.map(position => {
+    const column = bookPositionColumn(position, chapters.get(position.chapter_id) || []);
+    return column === null ? null : Math.floor(column / columnsPerView) + 1;
+  });
+}
+
+function updateTocChapter(chapterId){
+  if (tocLayer.hidden || popupKind !== 'toc') return;
+  const row = tocRows[tocSections.get(chapterId)] || null;
+  if (row === tocCurrentRow) return;
+  if (tocCurrentRow) tocCurrentRow.removeAttribute('aria-current');
+  tocCurrentRow = row;
+  if (tocCurrentRow) tocCurrentRow.setAttribute('aria-current', 'location');
+}
+
+function updateTocPageNumbers(){
+  if (tocLayer.hidden || !['toc','bookmarks'].includes(popupKind)) return;
+  const pages = bookPageNumbers(bookSession, tocPositions);
+  tocRows.forEach((row, index) => {
+    row.lastChild.textContent = pages[index] == null ? '' : pages[index];
+  });
+}
+
+function fillToc(entries){
+  const starts = new Map();
+  tocPositions = entries.map(([id], row) => {
+    if (!starts.has(id)) starts.set(id, row);
+    return {chapter_id:id};
+  });
+  tocSections = new Map();
+  let current = null;
+  for (const {chapter} of positionBlocks){
+    if (tocSections.has(chapter)) continue;
+    if (starts.has(chapter)) current = starts.get(chapter);
+    tocSections.set(chapter, current);
+  }
+  tocRows = entries.map(([, title, level], row) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.style.setProperty('--indent', Math.min(7, Math.max(0, level - 1)) * 11 + 'px');
+    const name = document.createElement('span');
+    name.className = 'toc-name';
+    name.textContent = title;
+    const page = document.createElement('span');
+    page.className = 'toc-page';
+    button.append(name, page);
+    button.addEventListener('click', () => popupAction('jump', row, true));
+    tocEntries.appendChild(button);
+    return button;
+  });
+  if (!tocRows.length) popupEmpty('这本书没有目录');
+}
+
+function hideReaderPopup(){
+  tocLayer.hidden = true;
+  popupKind = '';
+}
+
+function popupAction(action, data = null, close = false){
+  if (tocLayer.hidden) return;
+  if (close) hideReaderPopup();
+  if (bridge) bridge.popupAction(tocRequest, action, JSON.stringify(data));
+}
+
+tocLayer.addEventListener('pointerdown', event => {
+  if (event.target === tocLayer) popupAction('close', null, true);
+});
+tocPanel.addEventListener('keydown', event => {
+  const controls = Array.from(tocPanel.querySelectorAll('button, input, select'))
+    .filter(control => !control.disabled && control.offsetHeight);
+  const focused = controls.indexOf(document.activeElement);
+  if (event.key === 'Escape'){
+    event.preventDefault();
+    popupAction('escape', null, true);
+  } else if (event.key === 'Tab' && controls.length){
+    const offset = event.shiftKey ? -1 : 1;
+    const index = focused < 0 ? (event.shiftKey ? controls.length - 1 : 0)
+      : (focused + offset + controls.length) % controls.length;
+    event.preventDefault();
+    controls[index].focus();
+  } else if (popupKind === 'toc' && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)
+             && tocRows.length){
+    event.preventDefault();
+    const start = tocRows.indexOf(tocCurrentRow);
+    const index = event.key === 'Home' ? 0 : event.key === 'End' ? tocRows.length - 1
+      : focused < 0 ? Math.max(0, start)
+        : Math.max(0, Math.min(tocRows.length - 1, focused + (event.key === 'ArrowDown' ? 1 : -1)));
+    tocRows[index].focus();
+  } else if (popupKind === 'history' && ['ArrowDown', 'ArrowUp'].includes(event.key)){
+    const rows = Array.from(tocEntries.querySelectorAll('button'));
+    const search = popupSearch.querySelector('input');
+    const at = rows.indexOf(document.activeElement);
+    if (!rows.length) return;
+    event.preventDefault();
+    if (event.key === 'ArrowUp' && at <= 0) search.focus();
+    else rows[Math.min(rows.length - 1, at + (event.key === 'ArrowDown' ? 1 : -1))].focus();
+  }
+});
+
+function jumpInBook(position){
+  if (!bookSession) return;
+  highlight(null);
+  const target = positionBlocks.find(item => item.chapter === position.chapter_id);
+  readingPosition = {block: 0, offset: 0,
+    label: target ? target.element.textContent.trim().slice(0, 48) : '', ...position};
+  relayout();
+}
+
+// ══════════════════════════════════════════════
+//  4b：列定位 / 翻页（→/← = 朗读位置 ±1 列）+ 双页变淡
+// ══════════════════════════════════════════════
+
+// 像素横坐标（相对 book 左边界，与平移无关）→ 全局列索引（0 起）。
+// ★ 必须用 floor 按列的实际区间归位：列 k 占 [k*step, k*step+colW]，其后是中缝。
+//   不能用 round —— 一行文字几乎占满整列、且一句可能从列的右半段才起头，round 会把
+//   「靠列右边的片段」四舍五入进【下一列】→ 找「新页第一句」时误把上一页末句算成本页
+//   （翻页念到上一页那句的 bug 根因）。+1px 容差吸收子像素误差（中缝 GAP=48 远大于
+//   1px，绝不会把内容区越算到下一列）。
+function colOfRel(rel){
+  const m = metrics();
+  return Math.max(0, Math.floor((rel + 1) / m.step));
+}
+
+function columnsOfSeq(seq){
+  const bookLeft = book.getBoundingClientRect().left;
+  const cols = new Set();
+  for (const target of targetsBySeq.get(seq) || []){
+    for (const rect of target.getClientRects()){
+      if (rect.width && rect.height) cols.add(colOfRel(rect.left - bookLeft));
+    }
+  }
+  return Array.from(cols).sort((left, right) => left - right);
+}
+
+// 找出「最上方碰到第 col 列」的那一句 seq（= 该页第一句）。
+// 只有精确标记参与页首定位，段落降级只用于显示。
+function firstSeqInColumn(col){
+  const bookLeft = book.getBoundingClientRect().left;
+  const segs = book.querySelectorAll('.seg[data-seq]');
+  for (const el of segs){
+    const rects = el.getClientRects();
+    for (const r of rects){
+      if (r.width && r.height && colOfRel(r.left - bookLeft) === col){
+        const v = el.dataset.seq;
+        return (v === undefined || v === null) ? null : parseInt(v, 10);
+      }
+    }
+  }
+  return null;
+}
+
+// 双页变淡：双页 + 正在朗读(curHlSeq 有值)时，把「当前朗读页的另一页」盖上遮罩。
+// 单页 / 未朗读 → 不显示遮罩。位置按 activeCol 落在当前对开页的左列还是右列决定。
+function updateDim(){
+  if (columnsPerView < 2 || !targetsBySeq.has(curHlSeq)){
+    dimMask.style.display = 'none';
+    return;
+  }
+  const m = metrics();
+  // activeCol 在当前对开页内的位置：0=左页正在读→淡右页；1=右页正在读→淡左页
+  const posInSpread = activeCol - spread * columnsPerView;
+  let maskCol;   // 要变淡那一页在对开页内的位置（0 左 / 1 右）
+  if (posInSpread <= 0) maskCol = 1;      // 读左页 → 淡右页
+  else maskCol = 0;                        // 读右页 → 淡左页
+  // 遮罩覆盖 viewport 内该列的区域（viewport 已是纯内容区，左列[0,colW]、右列[colW+GAP, 满])
+  dimMask.style.display = 'block';
+  if (maskCol === 1){
+    dimMask.style.left = (m.colW + GAP) + 'px';
+    dimMask.style.width = m.colW + 'px';
+  } else {
+    dimMask.style.left = '0px';
+    dimMask.style.width = m.colW + 'px';
+  }
+}
+
+function updatePageArrows(totalSpreads){
+  if (curHlSeq !== null){
+    pageBack.disabled = activeCol <= 0;
+    pageForward.disabled = activeCol >= totalColumns(metrics().step) - 1;
+  } else {
+    pageBack.disabled = spread <= 0;
+    pageForward.disabled = spread >= totalSpreads - 1;
+  }
+}
+
+// 翻页（4b 核心）：dir=+1 往后 / -1 往前。分两条路（按是否正在朗读）：
+//   ① 正在朗读（curHlSeq 有值）：把朗读位置挪到相邻一列，返回该列「最上方那句」的 seq
+//      供 Python replay_from 从它整句念起（跨页半句也从它开头念——用户确认规则）。
+//        单页：每按挪一整页；双页：读左页→按→读右页(不翻页)，读右页→按→左右一起翻。
+//   ② 没在朗读（curHlSeq 为 null）：只翻页、不返回 seq（返回 null）→ Python 不 replay，
+//      不会开始朗读（修 bug：没朗读时翻页不该自动念）。此时按「整对开页」翻（更直觉）。
+// 到头就停 / 目标列无句子 → 返回 null（不动作）。
+function pageTurn(dir){
+  const m = metrics();
+  const totalCols = totalColumns(m.step);
+  const totalSpreads = Math.max(1, Math.ceil(totalCols / columnsPerView));
+
+  // ② 没在朗读：纯翻页（按整对开页），不触发朗读
+  if (curHlSeq === null || curHlSeq === undefined){
+    const ns = spread + dir;
+    if (ns < 0 || ns > totalSpreads - 1) return null;   // 到头就停
+    spread = ns;
+    applyTransform(m.step, true);
+    reportPage(totalSpreads);
+    return null;   // ★ 不返回 seq → Python 不 replay → 不开始朗读
+  }
+
+  // ① 正在朗读：把朗读位置挪到相邻一列，返回目标列首句供 replay
+  const target = activeCol + dir;
+  if (target < 0 || target > totalCols - 1) return null;   // 到头就停
+  const seq = firstSeqInColumn(target);
+  if (seq === null) return null;   // 该列没有可朗读的句子（空白/纯表格页）→ 不动作
+  // 落地：activeCol 切到目标列、翻到它所在对开页、刷新变淡
+  activeCol = target;
+  const targetSpread = Math.floor(target / columnsPerView);
+  spread = Math.max(0, Math.min(totalSpreads - 1, targetSpread));
+  applyTransform(m.step, true);
+  reportPage(totalSpreads);
+  updateDim();
+  return seq;
+}
+
+// 当前对开页「最上方那句」的 seq（空格空闲时从当前页开始念用）。
+// 双页时取左页(当前 spread 的第一列)顶上那句；找不到（空白/纯表格页）返回 null。
+function firstSeqOnCurrentPage(){
+  const col = spread * columnsPerView;
+  return firstSeqInColumn(col);
+}
+
+// ══════════════════════════════════════════════
+//  对外接口（Python 通过 runJavaScript 调用）
+// ══════════════════════════════════════════════
+
+function setContent(segs, keepPos, activeSeq){
+  bookSession = '';
+  readingPosition = null;
+  positionBlocks = [];
+  book.textContent = '';
+  imagePositions = [];
+  targetsBySeq = new Map();
+  for (const seg of segs){
+    const span = makeSegment(seg.seq, seg.text);
+    book.appendChild(span);
+    book.appendChild(document.createTextNode(' '));
+    targetsBySeq.set(seg.seq, [span]);
+  }
+  finishContent(keepPos, activeSeq);
+}
+
+function setRichContent(html, anchors, keepPos, activeSeq, session = '', position = null){
+  bookSession = session;
+  readingPosition = position;
+  book.innerHTML = html;
+  imagePositions = [];
+  positionBlocks = Array.from(book.querySelectorAll('[data-book-chapter]')).flatMap(section => {
+    const elements = Array.from(section.querySelectorAll('[data-reader-block], table'));
+    section.querySelectorAll('img').forEach((element, index) => {
+      const block = Math.max(0, elements.indexOf(element.closest('[data-reader-block], table')));
+      imagePositions.push({chapter: section.dataset.bookChapter, element, block, index});
+    });
+    return (elements.length ? elements : [section]).map((element, block) =>
+      ({chapter: section.dataset.bookChapter, element, block}));
+  });
+  for (const image of book.querySelectorAll('table img')){
+    const table = image.closest('table');
+    const link = image.closest('a');
+    const page = link && table.contains(link) ? link.cloneNode(false) : image;
+    table.before(page);
+    if (page !== image) page.append(image);
+  }
+  targetsBySeq = new Map();
+  const byBlock = new Map();
+  for (const anchor of anchors){
+    if (!byBlock.has(anchor.block_id)) byBlock.set(anchor.block_id, []);
+    byBlock.get(anchor.block_id).push(anchor);
+  }
+  for (const block of book.querySelectorAll('[data-reader-block]')){
+    const blockAnchors = byBlock.get(Number(block.dataset.readerBlock));
+    if (blockAnchors) placeAnchors(block, blockAnchors);
+  }
+  finishContent(keepPos, activeSeq);
+}
+
+function finishContent(keepPos, activeSeq){
+  document.body.classList.toggle('ebook', Boolean(bookSession));
+  let count = 0;
+  for (const character of book.textContent){
+    if (!/\s/u.test(character)) count++;
+  }
+  const unit = count >= 1000000 ? 'm' : count >= 10000 ? 'k' : '';
+  const value = unit ? Number((count / (unit === 'm' ? 1000000 : 1000)).toFixed(1)) : count;
+  wordCount.textContent = value + unit + ' 字';
+  if (!keepPos){
+    spread = 0;
+    activeCol = 0;
+  }
+  relayout();
+  highlight(activeSeq);
+}
+
+function makeSegment(seq, text){
+  const span = document.createElement('span');
+  span.className = 'seg';
+  span.dataset.seq = seq;
+  span.textContent = text;
+  return span;
+}
+
+function placeAnchors(block, anchors){
+  const exact = [];
+  const length = block.textContent.length;
+  for (const anchor of anchors){
+    if (anchor.mode === 'exact' && anchor.start >= 0 &&
+        anchor.start < anchor.end && anchor.end <= length){
+      targetsBySeq.set(anchor.seq, []);
+      exact.push(anchor);
+    } else {
+      targetsBySeq.set(anchor.seq, [block]);
+    }
+  }
+  if (!exact.length) return;
+
+  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+
+  let offset = 0;
+  let index = 0;
+  for (const node of nodes){
+    const value = node.data;
+    const end = offset + value.length;
+    if (index < exact.length && exact[index].start < end){
+      const fragment = document.createDocumentFragment();
+      let position = 0;
+      while (index < exact.length && exact[index].start < end){
+        const anchor = exact[index];
+        const left = Math.max(0, anchor.start - offset);
+        const right = Math.min(value.length, anchor.end - offset);
+        if (left < right){
+          if (left > position) fragment.appendChild(document.createTextNode(value.slice(position, left)));
+          const span = makeSegment(anchor.seq, value.slice(left, right));
+          fragment.appendChild(span);
+          targetsBySeq.get(anchor.seq).push(span);
+          position = right;
+        }
+        if (anchor.end > end) break;
+        index++;
+      }
+      if (position < value.length) fragment.appendChild(document.createTextNode(value.slice(position)));
+      node.parentNode.replaceChild(fragment, node);
+    }
+    offset = end;
+  }
+}
+
+function followHighlight(animate = true){
+  if (curHlSeq !== null){
+    const columns = columnsOfSeq(curHlSeq);
+    const here = columns.filter(col => Math.floor(col / columnsPerView) === spread);
+    if (!here.includes(activeCol) && columns.length){
+      activeCol = here.length ? here[0] : columns[0];
+      if (!here.length) goToSpread(Math.floor(activeCol / columnsPerView), animate);
+    }
+  }
+  updateDim();
+}
+
+function highlight(seq){
+  for (const target of targetsBySeq.get(curHlSeq) || []) target.classList.remove('hl');
+  const targets = targetsBySeq.get(seq) || [];
+  curHlSeq = seq == null ? null : seq;
+  for (const target of targets) target.classList.add('hl');
+  followHighlight();
+  updatePageArrows(Math.max(1, Math.ceil(totalColumns(metrics().step) / columnsPerView)));
+}
+
+// 主题：传 {bg,text,hl,faint} 的 rgb 字符串
+function setTheme(t){
+  const r = document.documentElement.style;
+  if (t.bg)    r.setProperty('--bg',    t.bg);
+  if (t.text)  r.setProperty('--text',  t.text);
+  if (t.hl)    r.setProperty('--hl',    t.hl);
+  if (t.faint) r.setProperty('--faint', t.faint);
+  if (t.weight) r.setProperty('--weight', t.weight);
+  document.body.style.background = t.bg || 'var(--bg)';
+  onResize();
+}
+
+function setReaderTypography({size, font, line_spacing, letter_spacing, margin}){
+  const style = document.documentElement.style;
+  style.setProperty('--fs', size + 'px');
+  style.setProperty('--reader-font', '"' + font + '"');
+  style.setProperty('--reader-line-spacing', line_spacing / 100);
+  style.setProperty('--reader-letter-spacing', letter_spacing ? letter_spacing + 'px' : 'normal');
+  style.setProperty('--pad-x', 56 * margin / 100 + 'px');
+  style.setProperty('--pad-y', 40 * margin / 100 + 'px');
+  onResize();
+}
+
+function beginResize(){
+  resizing = true;
+  pendingLayout = null;
+}
+
+function setColumns(n, width = window.innerWidth, height = window.innerHeight, request = 0){
+  pendingLayout = {columns: n === 2 ? 2 : 1, width, height, request};
+  resizing = false;
+  onResize();
+}
+
+function setReaderTop(px){
+  document.documentElement.style.setProperty('--reader-top', px + 'px');
+}
+
+// ── 测试专用：在网页内注入两个翻页按钮（产品不调用）──
+// QWebEngine 的网页是原生窗口，会盖住 Qt 普通按钮，故测试按钮画在网页里。
+function enableTestButtons(){
+  if (document.getElementById('test-pager')) return;
+  const box = document.createElement('div');
+  box.id = 'test-pager';
+  box.style.cssText =
+    'position:fixed;right:20px;bottom:16px;display:flex;gap:10px;z-index:9999;';
+  const mk = (label, fn)=>{
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.style.cssText =
+      'background:rgba(0,0,0,.55);color:#fff;border:none;border-radius:6px;'+
+      'padding:6px 14px;font:14px "微软雅黑";cursor:pointer;';
+    b.onmouseenter=()=>b.style.background='rgba(0,0,0,.8)';
+    b.onmouseleave=()=>b.style.background='rgba(0,0,0,.55)';
+    b.onclick=fn;
+    return b;
+  };
+  box.appendChild(mk('◀ 上一页', prevPage));
+  box.appendChild(mk('下一页 ▶', nextPage));
+  document.body.appendChild(box);
+}
+
+function onResize(){
+  if (resizing) return;
+  let request = 0;
+  if (pendingLayout){
+    const {width, height, columns} = pendingLayout;
+    if (Math.abs(window.innerWidth - width) > 1 || Math.abs(window.innerHeight - height) > 1) return;
+    if (!readingPosition) spread = Math.floor(spread * columnsPerView / columns);
+    columnsPerView = columns;
+    request = pendingLayout.request;
+    pendingLayout = null;
+  }
+  relayout();
+  if (bookSession) updateDim();
+  else followHighlight(false);
+  updateTocPageNumbers();
+  if (request && bridge) {
+    requestAnimationFrame(() => requestAnimationFrame(() => bridge.resizeFrameReady(request)));
+  }
+}
+window.addEventListener('resize', onResize);
+
+document.addEventListener('mousemove', event => {
+  const nearEdge = event.clientX < 50 || event.clientX >= window.innerWidth - 50
+    || event.clientY >= window.innerHeight - 56;
+  document.body.classList.toggle('show-navigation', nearEdge);
+});
+document.documentElement.addEventListener('mouseleave', () => {
+  document.body.classList.remove('show-navigation');
+});
+for (const [button, direction] of [[pageBack, -1], [pageForward, 1]]){
+  button.addEventListener('mousedown', event => {
+    if (event.button === 0) event.preventDefault();
+  });
+  button.addEventListener('click', () => {
+    if (bridge) bridge.turnPage(direction);
+    button.blur();
+  });
+}
+
+// ── 4b：Ctrl+点击正文某句 → 从那句开始念 ──
+// 全局键盘钩子不吞 Ctrl，网页正常收到 ev.ctrlKey。点到的元素往上找带 data-seq
+// 的祖先（一句可能被包在 <strong> 等里、拆成多个 span），拿到 seq 交 Python replay。
+book.addEventListener('click', function(ev){
+  if (!ev.ctrlKey) return;
+  let el = ev.target;
+  while (el && el !== book){
+    if (el.dataset && el.dataset.seq !== undefined){
+      const seq = parseInt(el.dataset.seq, 10);
+      if (!isNaN(seq) && bridge && bridge.jumpToSeq){
+        ev.preventDefault();
+        bridge.jumpToSeq(seq);
+      }
+      return;
+    }
+    el = el.parentNode;
+  }
+});
+</script>
+<script src="reader_popups.js"></script>
+</body>
+</html>

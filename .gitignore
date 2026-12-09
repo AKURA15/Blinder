@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+.env
+*.log
+_tmp_*
+
+build/
+dist/
+claude-pet/assets/icon.ico

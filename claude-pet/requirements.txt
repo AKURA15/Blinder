@@ -1,0 +1,15 @@
+pywebview>=5.0
+PyQt5>=5.15
+PyQtWebEngine>=5.15
+PyQt5-Frameless-Window>=0.8.1
+pywin32>=312
+winrt-Windows.UI.Composition.Interop>=4,<5; platform_system == "Windows" and python_version >= "3.11"
+winrt-Windows.System.Interop>=4,<5; platform_system == "Windows" and python_version >= "3.11"
+winrt-Windows.Foundation.Numerics; platform_system == "Windows" and python_version >= "3.11"
+markdown-it-py>=3.0
+mdit-py-plugins>=0.4
+lingua-language-detector>=2.0
+pynput>=1.8
+edge-tts>=7.4.2
+EbookLib>=0.19
+markdownify>=1.2
